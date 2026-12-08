@@ -21,6 +21,37 @@ public final class NativeSocketTest {
         rejected(args[0], "0".repeat(64));
         rejected(args[1], pin(args[1]));
         rejected(args[3], pin);
+        String video = "HTTP/1.1 200 OK\r\nContent-Type: application/x-boox-video\r\nX-Video-Protocol: 1\r\nX-Capture-Session: socket-session\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\n\0\0\0\1\0\r\n0\r\n\r\n";
+        try (Peer peer = new Peer(args[0], video); PinnedClient.VideoBody body = client(peer, pin).video("h264", "socket-session")) {
+            check(body.input.readAllBytes().length == 5, "Pinned video chunked body");
+            check(peer.result.get(3, TimeUnit.SECONDS).startsWith("GET /api/video?codec=h264"), "Video endpoint negotiated");
+        }
+        for (String reply : new String[]{video.replace("socket-session", "wrong-session"), video.replace("application/x-boox-video", "image/jpeg"), video.replace("X-Video-Protocol: 1", "X-Video-Protocol: 2")}) {
+            try (Peer peer = new Peer(args[0], reply)) { fails(() -> client(peer, pin).video("h264", "socket-session")); }
+        }
+        try (Peer peer = new Peer(args[0], video)) {
+            fails(() -> client(peer, "0".repeat(64)).video("h264", "socket-session"));
+            check(peer.result.get(3, TimeUnit.SECONDS).isEmpty(), "Video wrong-pin rejection before credentials");
+        }
+        String delayedVideo = video.substring(0, video.indexOf("\r\n\r\n")) + "\r\nX-Delay-Body: yes\r\n\r\n5\r\n";
+        try (Peer peer = new Peer(args[0], delayedVideo)) {
+            PinnedClient connection = client(peer, pin);
+            connection.setTimeouts(1000, 6000);
+            try (PinnedClient.VideoBody body = connection.video("h264", "socket-session")) {
+                ExecutorService reader = Executors.newSingleThreadExecutor();
+                try {
+                    Future<?> reading = reader.submit(() -> {
+                        try { body.input.read(); throw new AssertionError("Cancelled stream delivered data"); }
+                        catch (IOException expected) { }
+                    });
+                    long started = System.nanoTime();
+                    connection.cancel();
+                    check(System.nanoTime() - started < TimeUnit.SECONDS.toNanos(1), "Streaming cancellation must not block the caller");
+                    reading.get(2, TimeUnit.SECONDS);
+                    fails(() -> connection.video("h264", "socket-session"));
+                } finally { reader.shutdownNow(); }
+            }
+        }
         try (Peer peer = new Peer(args[0], "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")) {
             fails(() -> client(peer, pin).frame(0));
         }
@@ -130,6 +161,7 @@ public final class NativeSocketTest {
                     if (reply != null) {
                         accepted.getOutputStream().write(reply.getBytes(StandardCharsets.US_ASCII));
                         accepted.getOutputStream().flush();
+                        if (reply.contains("X-Delay-Body: yes")) release.await(5, TimeUnit.SECONDS);
                     } else { release.await(5, TimeUnit.SECONDS); }
                 } catch (IOException expected) { }
                 return request.toString();

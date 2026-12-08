@@ -87,21 +87,31 @@ static void DisplayConfigurationChanged(CGDirectDisplayID display, CGDisplayChan
 - (NSString *)lastError { return _lastError; }
 
 - (CGDirectDisplayID)createExtendedDisplayWithOrientation:(BXDisplayOrientation)orientation {
+    BOOL portrait = orientation == BXDisplayOrientationPortrait;
+    return [self createExtendedDisplayWithWidth:(portrait ? 620 : 1240) height:(portrait ? 827 : 930)
+        physicalSize:(portrait ? CGSizeMake(157.5, 210) : CGSizeMake(210, 157.5))];
+}
+
+- (CGDirectDisplayID)createExtendedDisplayWithWidth:(unsigned int)width height:(unsigned int)height physicalSize:(CGSize)physicalSize {
     NSAssert([NSThread isMainThread], @"Create displays on the main thread");
     if (_display) return _display.displayID;
     _lastError = nil;
     if (!_observingConfiguration) { _lastError = @"Could not observe display configuration changes."; return 0; }
     atomic_fetch_add_explicit(&_displayGeneration, 1, memory_order_relaxed);
     if (!self.available) { _lastError = @"This macOS release does not expose the required virtual display APIs."; return 0; }
-    BOOL portrait = orientation == BXDisplayOrientationPortrait;
+    if (width < 320 || height < 320 || width > 4096 || height > 4096 ||
+        !isfinite(physicalSize.width) || !isfinite(physicalSize.height) ||
+        physicalSize.width < 20 || physicalSize.height < 20 || physicalSize.width > 500 || physicalSize.height > 500) {
+        _lastError = @"Invalid BOOX display geometry."; return 0;
+    }
     @autoreleasepool {
     @try {
         CGVirtualDisplayDescriptor *descriptor = [[NSClassFromString(@"CGVirtualDisplayDescriptor") alloc] init];
         descriptor.name = @"BOOX Extended Desktop";
         descriptor.queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-        descriptor.maxPixelsWide = portrait ? 1860 : 2480;
-        descriptor.maxPixelsHigh = portrait ? 2480 : 1860;
-        descriptor.sizeInMillimeters = portrait ? CGSizeMake(157.5, 210) : CGSizeMake(210, 157.5);
+        descriptor.maxPixelsWide = width * 2;
+        descriptor.maxPixelsHigh = height * 2;
+        descriptor.sizeInMillimeters = physicalSize;
         descriptor.vendorID = 0xB00;
         descriptor.productID = 0x4A1C;
         // A new session identifier avoids macOS restoring a stale mirrored layout.
@@ -116,9 +126,7 @@ static void DisplayConfigurationChanged(CGDirectDisplayID display, CGDisplayChan
         if (!display) { _lastError = @"macOS refused to create the virtual display."; return 0; }
         CGVirtualDisplaySettings *settings = [[NSClassFromString(@"CGVirtualDisplaySettings") alloc] init];
         settings.hiDPI = 1;
-        // Portrait uses fewer logical points (620x827) so UI renders ~1.5x
-        // larger on the panel; the HiDPI buffer stays 1240x1654 for a sharp stream.
-        CGVirtualDisplayMode *mode = [[NSClassFromString(@"CGVirtualDisplayMode") alloc] initWithWidth:(portrait ? 620 : 1240) height:(portrait ? 827 : 930) refreshRate:60.0];
+        CGVirtualDisplayMode *mode = [[NSClassFromString(@"CGVirtualDisplayMode") alloc] initWithWidth:width height:height refreshRate:60.0];
         if (!mode) { _lastError = @"macOS refused the BOOX display mode."; return 0; }
         settings.modes = @[mode];
         if (![display applySettings:settings]) { _lastError = @"macOS could not apply the BOOX display mode."; return 0; }

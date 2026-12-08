@@ -14,6 +14,7 @@ typedef NS_ENUM(NSInteger, BXDisplayOrientation) {
 @property(nonatomic, readonly, nullable) NSString *lastError;
 @property(nonatomic, copy, nullable) void (^onConfigurationChanged)(void);
 - (CGDirectDisplayID)createExtendedDisplayWithOrientation:(BXDisplayOrientation)orientation NS_SWIFT_NAME(createExtendedDisplay(orientation:));
+- (CGDirectDisplayID)createExtendedDisplayWithWidth:(unsigned int)width height:(unsigned int)height physicalSize:(CGSize)physicalSize NS_SWIFT_NAME(createExtendedDisplay(width:height:physicalSize:));
 /// Call after the new display appears in CGGetActiveDisplayList.
 - (BOOL)arrangeExtendedDisplayAtOrigin:(CGPoint)origin NS_SWIFT_NAME(arrangeExtendedDisplay(at:));
 - (void)removeDisplay;

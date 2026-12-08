@@ -1,5 +1,31 @@
 # BOOX Sidecar validation — 2026-10-28
 
+## Note Max and hardware video source changes (2026-12-08)
+
+Current source v0.5.0 adds native Note Max geometry, fixed full-rate capture,
+hardware video and runtime codec negotiation with JPEG fallback. Historical
+hardware results below remain specific to their original Air4 C builds.
+
+Verified in this workspace:
+
+- Mac application builds and packages with an ad-hoc signature; signature verification passes.
+- Existing Mac pairing/USB, display-placement, TLS/authority/socket and input helpers pass; added tests cover stream framing, bounded slow-client recovery and authority revocation during chunked TLS delivery.
+- The actual new VideoEncoder converts colored synthetic BGRA frames through the GPU into grayscale NV12 and produces initial hardware H.264 Main/HEVC Main sync frames at 3200 × 2400 and 2400 × 3200 on an M4 Max.
+- Android debug APK builds and lint passes. JVM tests cover existing native/session/input behavior plus video framing limits; 26 real TLS checks include chunked video, wrong-pin/session/protocol rejection and cancellation of a blocked video reader.
+- All 51 development-browser tests and 10 synthetic packaged-host smoke tests pass, including 3200-pixel settings and rejection of native video in development mode.
+
+Synthetic encode tests establish native-size hardware execution and packet
+configuration, not sustained 60 FPS or physical image quality. No Note Max was
+attached; Android hardware decode/Surface behavior, actual BSR response, visible
+latency and battery remain pending in [HARDWARE-TEST.md](HARDWARE-TEST.md).
+
+To repeat the Mac GPU/encoder checks on suitable hardware:
+
+```sh
+sh macos/Tests/run-helper-tests.sh --hardware
+```
+
+
 Historical environment: Apple Silicon Mac, macOS 26.6.2, Swift 6.3.3 Command Line Tools. Those releases required macOS 14 for USB, 15 for encrypted Wi-Fi. Tablet recorded for those runs: BOOX NoteAir4C running Android 13. Current protocol-2 source requires macOS 15+ for both native routes; the results and test counts below are historical, not current-build acceptance.
 
 ## Historical v0.3 evidence (2026-10-28)

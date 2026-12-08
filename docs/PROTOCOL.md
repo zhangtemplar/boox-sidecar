@@ -37,6 +37,7 @@ Every `/api/` request requires `Authorization: Bearer TOKEN`; `/health` is publi
 | `GET /api/displays` | `{"displays":[{"id":UInt32,"name":String,"width":Int,"height":Int}]}` |
 | `POST /api/settings` | Partial settings object; returns status |
 | `GET /api/frame?after=ID` | Latest JPEG newer than ID, or 204 if none; `after` is an integer >= -1 |
+| `GET /api/video?codec=h264\|hevc` | Native authenticated chunked video stream; additive video protocol 1 |
 | `POST /api/input` | Tap, right-click, drag or scroll; returns `{"ok":true}` or error |
 
 Status fields:
@@ -58,7 +59,7 @@ orientation: "landscape" | "portrait"
 
 `width`/`height` describe the latest encoded frame and can be zero before a frame exists. `displayAsleep` reports that macOS put the display to sleep: capture pauses and automatically resumes on wake, so a receiver should keep its last frame, reduce polling and avoid clearing to a blank screen. `extendedDesktop` means the selected source is the host-created virtual display. `virtualDisplayID=0` means none exists. `spki_sha256` is the public-key pin, not a replacement for bearer authentication. `host_id` is a public, non-secret identity included in authenticated status and Bonjour; `/health` remains only `ok` and `protocol`. `jpegBytes` and `encodeMilliseconds` describe the latest frame, not end-to-end latency. Clients should tolerate additional fields.
 
-Settings accept `fps` (integer 1–60), `grayscale` (Boolean), `maxWidth` (integer 600–2480), `jpegQuality` (number 0.4–0.95). Display selection is restricted to the local Mac UI. Any remote payload containing `displayID` is rejected with HTTP 403 before applying other fields. Unknown keys and invalid types/ranges are rejected. Changing capture settings restarts an active stream. Capture start/stop and virtual-display creation/removal remain local Mac actions; there is no remote capture-start endpoint.
+Settings accept `fps` (integer 1–60, JPEG delivery cadence), `grayscale` (Boolean), `maxWidth` (integer 600–3200), `jpegQuality` (number 0.4–0.95), and `videoBitrate` (integer 4–80, target Mb/s). Native capture remains at a 60-FPS ceiling. JPEG cadence/quality and video bitrate updates preserve the capture session; source, size or grayscale changes restart capture. Display selection remains restricted to the local Mac UI. Any remote payload containing `displayID` is rejected with HTTP 403 before applying other fields. Unknown keys and invalid types/ranges are rejected. Capture start/stop and virtual-display lifecycle remain local actions.
 
 JPEG responses carry `X-Frame-ID`, `X-Frame-Width`, `X-Frame-Height`, and `X-Capture-Session`. Status reports `capture_session` (empty while stopped); input requests must include the matching `capture_session`. Session changes invalidate pending frames and input. Stop, source loss, capture permission errors, and Forget pairing revoke queued sends and cancel sensitive connections. Already transmitted bytes cannot be retracted. HTTP/1.1 connections support keep-alive. The native client reuses its TLS socket factory and hostname verifier across requests. The host retains only the latest JPEG. Clients preserve aspect ratio, bound requests and decoding, and discard obsolete results after settings/session changes. The native receiver has separate frame/decode and ordered input workers, one displayed bitmap and at most one pending bitmap; responses are capped at 64 KiB JSON / 12 MiB JPEG with additional decode bounds. It retains the last frame while `displayAsleep` is true, and otherwise clears frames on capture stop, missing permission or connection failure. The browser keeps one frame fetch/decode in flight.
 
@@ -77,11 +78,65 @@ A drag uses a fresh UUID `drag_id` and ordered `start`, `move`, then `end` or `c
 
 Errors use `{"error":"human readable message"}`. Unknown paths return 404, wrong methods 405, missing/incorrect tokens 401. Clients handle missing permission/start, 204, reconnect, rotation and stale-session cancellation.
 
+## Native video protocol 1
+
+Video is additive to protocol 2 and uses the same pinned TLS listeners, bearer
+credential and capture-session authority. Existing protocol-2 pairing remains
+valid; older clients/hosts use JPEG. Development browser/demo mode rejects the
+video endpoint. Capture must already be running, and only `codec=h264` or
+`codec=hevc` is accepted; the endpoint cannot start capture or select a source.
+
+Status adds `videoProtocol` (1 for native hosts, 0 for browser/demo),
+`videoCodecs`, `videoWidth`, `videoHeight`, `videoFrames`, `videoBitrate`,
+`captureFPS`, and `deviceProfile`. Offered codecs are candidates: hardware
+encoder creation can still fail and return HTTP 503. Receiver capability checks
+must cover the exact size, Main profile/level, 60 FPS, bitrate and hardware
+classification before opening video.
+
+Successful responses have `Content-Type: application/x-boox-video`,
+`Transfer-Encoding: chunked`, `X-Video-Protocol: 1`, and the current
+`X-Capture-Session`. HTTP chunk boundaries are independent of packet boundaries.
+Every binary packet starts with a 4-byte big-endian unsigned payload length,
+excluding those four bytes, followed by:
+
+| Kind byte | Payload after kind | Limits / meaning |
+| --- | --- | --- |
+| 0 | Empty | Heartbeat, typically every two seconds |
+| 1 | UTF-8 JSON | Configuration, at most 64 KiB JSON |
+| 2 | Sequence (8-byte BE), PTS microseconds (8-byte BE), flags (1 byte), Annex-B access unit | Bit 0 is sync; other bits rejected; at most 8 MiB total payload |
+
+Configuration JSON contains `version:1`, `codec`, `width`, `height`,
+`capture_session`, and `csd`: base64 Annex-B parameter sets. H.264 has separate
+SPS/PPS entries; HEVC has one concatenated VPS/SPS/PPS entry. Configuration
+precedes every sync frame and is bundled with that access unit for sending.
+The same configuration does not recreate the decoder. A changed configuration
+requires reconnect/recovery. Native dimensions are bounded to 8192 per side
+and 8 million pixels.
+
+Sequences count encoded access units, not raw capture samples. PTS values must
+increase, but are host timestamps, not synchronized Android presentation
+clocks. Android presents decoded output promptly. Clients must receive a sync
+frame initially and after a sequence gap; arbitrary predicted-frame dropping
+breaks reference chains. A slow subscriber retains one send and one pending
+frame, skips to sync recovery after overload, and never resumes a broken
+predicted-frame chain. The encoder retains a latest raw frame and at most three
+submissions. There is no custom adaptive-FPS controller.
+
+Each chunk send checks the current sharing-authority ticket. Stop, source loss,
+session change, credential revocation, listener shutdown and certificate expiry
+close the stream. Already sent data cannot be retracted. The receiver retains
+separate status/input workers, validates pin/session before accepting the body,
+and cancels its network reader and asynchronous decoder on lifecycle/session
+changes. Normal authenticated status traffic maintains client liveness even
+while video content is static. Automatic mode tries another eligible hardware
+codec on failure, then falls back to JPEG for that capture; explicit selection
+falls back directly. Connect or selecting a mode retries video.
+
 ## Display and refresh integration
 
-The Mac's isolated Objective-C backend creates a 1240 × 930 logical, 2480 × 1860 HiDPI virtual display at nominal 60 Hz in extended rather than mirrored mode. A local Landscape/Portrait selection recreates it as a taller display (620 × 827 logical, 1240 × 1654 HiDPI) so interface elements render about 50% larger on the panel; status `orientation` reports the active shape. It restores a valid saved position. Local Left/Right selection replaces that position, preferring the chosen side of the main display and falling back outside the other displays to avoid overlap. Status `position` reports the preferred side. This uses undocumented CoreGraphics interfaces and is experimental. It supplies a capture source; it does not determine the BOOX panel's waveform or physical refresh rate.
+The Mac's local device profile creates an extended HiDPI display at nominal 60 Hz. Note Max uses 1600 × 1200 logical / 3200 × 2400 native landscape and 1200 × 1600 logical / 2400 × 3200 native portrait. Note Air4 C retains 1240 × 930 logical / 2480 × 1860 native landscape. For Air4 C, local Portrait recreates it as a taller display (620 × 827 logical, 1240 × 1654 HiDPI) so interface elements render about 50% larger on the panel; status `orientation` reports the active shape. It restores a valid saved position. Local Left/Right selection replaces that position, preferring the chosen side of the main display and falling back outside the other displays to avoid overlap. Status `position` reports the preferred side. This uses undocumented CoreGraphics interfaces and is experimental. It supplies a capture source; it does not determine the BOOX panel's waveform or physical refresh rate.
 
-The native Android receiver renders bitmaps directly using Canvas, without WebView or JavaScript bridges. Optional refresh controls discover the firmware's public `android.onyx.optimization.EInkHelper` app-scoped APIs and symbolic mode constants. Existing mode is preserved until the user chooses another. **Faster panel…** explicitly requests X mode after explaining reduced detail/ghosting; stream presets never imply waveform changes. Readiness and delayed readback are required because vendor setters may swallow errors. Blocked hidden APIs are not bypassed. Full refresh is offered only when a supported SDK API exists; otherwise direct the user to BOOX E Ink Center. Browser **Reload frame** never means a hardware panel refresh.
+The native receiver uses MediaCodec with a TextureView Surface for hardware video and Canvas bitmaps for JPEG, without WebView or JavaScript bridges. Both preserve aspect ratio and map input to the displayed image. Optional refresh controls discover the firmware's public `android.onyx.optimization.EInkHelper` app-scoped APIs and symbolic mode constants. Existing mode is preserved until the user chooses another. **Faster panel…** explicitly requests X mode after explaining reduced detail/ghosting; stream presets never imply waveform changes. Readiness and delayed readback are required because vendor setters may swallow errors. Blocked hidden APIs are not bypassed. Full refresh is offered only when a supported SDK API exists; otherwise direct the user to BOOX E Ink Center. Browser **Reload frame** never means a hardware panel refresh.
 
 ## Packaging and demo
 

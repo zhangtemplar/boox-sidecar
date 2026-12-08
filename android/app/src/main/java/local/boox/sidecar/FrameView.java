@@ -23,6 +23,8 @@ final class FrameView extends View {
     private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final RectF imageBounds = new RectF();
     private Bitmap bitmap;
+    private boolean video;
+    private int videoWidth, videoHeight;
     private int currentSession = -1;
     private int lastDrawnSession = -1;
     private String frameCaptureSession = "";
@@ -56,6 +58,8 @@ final class FrameView extends View {
     }
 
     void setFrame(Bitmap frame, int session, String captureSession) {
+        video = false;
+        setBackgroundColor(Color.WHITE);
         if (bitmap != null && (bitmap.getWidth() != frame.getWidth() || bitmap.getHeight() != frame.getHeight())) { cancelTimers(); gesture.clear(); }
         bitmap = frame;
         currentSession = session;
@@ -65,11 +69,19 @@ final class FrameView extends View {
 
     void clearFrame() {
         bitmap = null;
+        video = false;
+        setBackgroundColor(Color.WHITE);
         frameCaptureSession = "";
         drawnCaptureSession = "";
         gesture.clear();
         cancelTimers();
         imageBounds.setEmpty();
+        invalidate();
+    }
+    void setVideoFrame(int width, int height, int session, String captureSession) {
+        bitmap = null; video = true; videoWidth = width; videoHeight = height;
+        currentSession = session; frameCaptureSession = captureSession;
+        setBackgroundColor(Color.TRANSPARENT);
         invalidate();
     }
     void setInput(boolean enabled, InputListener listener) {
@@ -87,18 +99,19 @@ final class FrameView extends View {
 
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        if (bitmap == null) { imageBounds.setEmpty(); return; }
-        float scale = Math.min((float) getWidth() / bitmap.getWidth(), (float) getHeight() / bitmap.getHeight());
-        float width = bitmap.getWidth() * scale;
-        float height = bitmap.getHeight() * scale;
+        if (bitmap == null && !video) { imageBounds.setEmpty(); return; }
+        int sourceWidth = video ? videoWidth : bitmap.getWidth(), sourceHeight = video ? videoHeight : bitmap.getHeight();
+        float scale = Math.min((float) getWidth() / sourceWidth, (float) getHeight() / sourceHeight);
+        float width = sourceWidth * scale;
+        float height = sourceHeight * scale;
         imageBounds.set((getWidth() - width) / 2, (getHeight() - height) / 2,
                 (getWidth() + width) / 2, (getHeight() + height) / 2);
-        canvas.drawBitmap(bitmap, null, imageBounds, paint);
+        if (!video) canvas.drawBitmap(bitmap, null, imageBounds, paint);
         drawnCaptureSession = frameCaptureSession;
         gesture.frame(drawnCaptureSession, imageBounds.left, imageBounds.top, imageBounds.width(), imageBounds.height());
         if (lastDrawnSession != currentSession) {
             lastDrawnSession = currentSession;
-            Log.i("BooxSidecar", "First native frame drawn: " + bitmap.getWidth() + "x" + bitmap.getHeight()
+            Log.i("BooxSidecar", "First native frame drawn: " + sourceWidth + "x" + sourceHeight
                     + " session=" + currentSession);
         }
     }

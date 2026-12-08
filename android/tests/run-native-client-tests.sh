@@ -40,6 +40,10 @@ make_fixture -genkeypair -alias test -keyalg RSA -keysize 2048 -storetype PKCS12
   "$project_root/android/app/src/main/java/local/boox/sidecar/TouchGesture.java" \
   "$project_root/android/tests/TouchGestureTest.java" \
   "$project_root/android/tests/NativeClientTest.java"
+"$java_home/bin/javac" -d "$work_dir/classes" \
+  "$project_root/android/app/src/main/java/local/boox/sidecar/VideoPacket.java" \
+  "$project_root/android/tests/VideoPacketTest.java"
+"$java_home/bin/java" -cp "$work_dir/classes" local.boox.sidecar.VideoPacketTest
 "$java_home/bin/java" -cp "$work_dir/classes:$sdk_home/platforms/android-35/android.jar" \
   local.boox.sidecar.NativeClientTest "$work_dir/valid.p12" "$work_dir/expired.p12"
 "$java_home/bin/java" -cp "$work_dir/classes:$sdk_home/platforms/android-35/android.jar" \

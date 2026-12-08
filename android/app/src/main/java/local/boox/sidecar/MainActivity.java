@@ -12,6 +12,11 @@ import android.os.Build;
 import android.os.PowerManager;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
+import android.graphics.Matrix;
+import android.graphics.SurfaceTexture;
+import android.view.TextureView;
+import java.util.ArrayList;
+import java.util.List;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.os.Bundle;
@@ -50,6 +55,17 @@ public final class MainActivity extends Activity {
     private final SessionCoordinator<PinnedClient> sessions = new SessionCoordinator<>();
     private final AtomicReference<JSONObject> pendingSettings = new AtomicReference<>();
     private final AtomicReference<PendingFrame> pendingFrame = new AtomicReference<>();
+    private final VideoReceiver videoReceiver = new VideoReceiver();
+    private CodecInventory codecs;
+    private TextureView videoView;
+    private volatile JSONObject videoStatus = new JSONObject();
+    private volatile String failedVideoCapture = "", videoFailure = "", videoPreference = "auto";
+    private int videoWidth, videoHeight;
+    private final List<String> failedVideoCodecs = new ArrayList<>();
+    private String selectedVideoCapture = "";
+    private long videoSurfaceWaitAt;
+    private long lastVideoMeasurement;
+    private volatile int currentSession;
     private final BooxRefresh refresh = new BooxRefresh();
     private SharedPreferences preferences;
     private FrameView frameView;
@@ -92,15 +108,18 @@ public final class MainActivity extends Activity {
         super.onCreate(state);
         worker.setRemoveOnCancelPolicy(true);
         preferences = getSharedPreferences("pairing", MODE_PRIVATE);
+        boolean noteMax = Build.MODEL.toLowerCase(java.util.Locale.ROOT).replaceAll("[^a-z0-9]", "").contains("notemax");
+        codecs = new CodecInventory();
+        videoPreference = preferences.getString("videoMode", "auto");
         fps = preferences.getInt("fps", 60);
         fps = Math.max(1, Math.min(60, fps));
-        color = preferences.getBoolean("color", true);
-        maxWidth = preferences.getInt("maxWidth", 1240);
+        color = preferences.getBoolean("color", !noteMax);
+        maxWidth = preferences.getInt("maxWidth", noteMax ? 3200 : 1240);
         jpegQuality = Math.max(0.4, Math.min(0.95, preferences.getFloat("jpegQuality", 0.70f)));
         discovery = new MacDiscovery(this);
         connectivity = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
         powerManager = (PowerManager) getSystemService(POWER_SERVICE);
-        maxWidth = Math.max(600, Math.min(2480, maxWidth));
+        maxWidth = Math.max(600, Math.min(3200, maxWidth));
         buildUi();
         setFullscreen(true);
         Log.i("BooxSidecar", "Native receiver ready; full-refresh API " + (refresh.available() ? "available" : "unavailable"));
@@ -126,6 +145,16 @@ public final class MainActivity extends Activity {
                     insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
             return insets;
         });
+        videoView = new TextureView(this);
+        videoView.setOpaque(false);
+        videoView.setAlpha(0);
+        videoView.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            @Override public void onSurfaceTextureAvailable(SurfaceTexture texture, int width, int height) { ensureVideo(); }
+            @Override public void onSurfaceTextureSizeChanged(SurfaceTexture texture, int width, int height) { fitVideo(); }
+            @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture texture) { videoReceiver.stop(); return true; }
+            @Override public void onSurfaceTextureUpdated(SurfaceTexture texture) { }
+        });
+        root.addView(videoView, new FrameLayout.LayoutParams(-1, -1));
         frameView = new FrameView(this);
         root.addView(frameView, new FrameLayout.LayoutParams(-1, -1));
         controls = new LinearLayout(this);
@@ -141,6 +170,7 @@ public final class MainActivity extends Activity {
         first.addView(button("Connect", this::startSession));
         first.addView(button("Advanced pairing…", this::showConnectionDialog));
         first.addView(button("Connection: Auto / USB / Wi-Fi", this::showRouteModes));
+        first.addView(button("Video / JPEG…", this::showVideoModes));
         first.addView(button("Fullscreen", () -> setFullscreen(!fullscreen)));
         refreshButton = button(refresh.available() ? "Full refresh" : "E Ink Center…", this::requestRefresh);
         first.addView(refreshButton);
@@ -149,14 +179,14 @@ public final class MainActivity extends Activity {
         controls.addView(scrolling(first));
         LinearLayout second = row();
         TextView rateLabel = new TextView(this);
-        rateLabel.setText("Stream FPS: ");
+        rateLabel.setText("JPEG FPS: ");
         second.addView(rateLabel);
         for (int rate : new int[]{5, 15, 30, 60}) {
             second.addView(button(Integer.toString(rate), () -> {
                 fps = rate;
                 preferences.edit().putInt("fps", fps).apply();
                 queueSettings();
-                Toast.makeText(this, "Requested " + fps + " FPS; panel refresh may be lower.", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "JPEG requests: " + fps + " FPS. Video capture stays at 60 FPS.", Toast.LENGTH_SHORT).show();
             }));
         }
         CheckBox colorToggle = new CheckBox(this);
@@ -191,7 +221,7 @@ public final class MainActivity extends Activity {
         TextView widthLabel = new TextView(this);
         widthLabel.setText("Max width: ");
         third.addView(widthLabel);
-        for (int width : new int[]{1240, 1860, 2480}) {
+        for (int width : new int[]{1240, 1600, 1860, 2400, 2480, 3200}) {
             third.addView(button(Integer.toString(width), () -> {
                 maxWidth = width;
                 preferences.edit().putInt("maxWidth", width).apply();
@@ -286,6 +316,96 @@ public final class MainActivity extends Activity {
                         }).setNegativeButton("Cancel", null).show();
     }
 
+    private void showVideoModes() {
+        String[] values = {"auto", "h264", "hevc", "jpeg"};
+        int selected = java.util.Arrays.asList(values).indexOf(videoPreference);
+        new AlertDialog.Builder(this).setTitle("Streaming format")
+                .setSingleChoiceItems(new String[]{"Automatic hardware video", "H.264 hardware video", "HEVC hardware video", "JPEG compatibility"}, selected,
+                        (dialog, which) -> {
+                            videoPreference = values[which];
+                            preferences.edit().putString("videoMode", videoPreference).apply();
+                            dialog.dismiss(); startSession();
+                        }).setNegativeButton("Cancel", null).show();
+    }
+
+    private boolean wantsVideo() {
+        return sessions.captureReady() && videoStatus.optInt("videoProtocol") == 1 && !"jpeg".equals(videoPreference)
+                && !sessions.captureSession().equals(failedVideoCapture);
+    }
+
+    private synchronized void ensureVideo() {
+        if (!resumed || !sessions.captureReady()) { videoReceiver.stop(); return; }
+        if (!wantsVideo()) return;
+        if (!videoView.isAvailable()) {
+            if (videoSurfaceWaitAt == 0) videoSurfaceWaitAt = SystemClock.elapsedRealtime();
+            if (SystemClock.elapsedRealtime() - videoSurfaceWaitAt > 4000) {
+                failedVideoCapture = sessions.captureSession(); videoFailure = "video surface unavailable";
+            }
+            return;
+        }
+        videoSurfaceWaitAt = 0;
+        PinnedClient owner = client;
+        SessionRouter.Pairing pairing = routePairing;
+        String capture = sessions.captureSession();
+        if (!capture.equals(selectedVideoCapture)) {
+            selectedVideoCapture = capture; failedVideoCodecs.clear(); videoFailure = "";
+        }
+        SurfaceTexture texture = videoView.getSurfaceTexture();
+        if (owner == null || pairing == null || texture == null || !capture.equals(videoStatus.optString("capture_session"))) return;
+        if (videoReceiver.matches(owner, capture, texture)) return;
+        int width = videoStatus.optInt("videoWidth"), height = videoStatus.optInt("videoHeight");
+        if (width < 2 || height < 2) return;
+        List<String> offered = new ArrayList<>();
+        org.json.JSONArray candidates = videoStatus.optJSONArray("videoCodecs");
+        if (candidates != null) for (int i = 0; i < candidates.length(); i++) {
+            String candidate = candidates.optString(i);
+            if (!failedVideoCodecs.contains(candidate)) offered.add(candidate);
+        }
+        CodecInventory.Decoder selection = codecs.select(videoPreference, width, height, videoStatus.optInt("videoBitrate", 20) * 1_000_000, offered);
+        if (selection == null) {
+            failedVideoCapture = capture; videoFailure = "no hardware decoder for this size/profile at 60 FPS";
+            videoView.setAlpha(0); frameView.clearFrame();
+            return;
+        }
+        int generation = currentSession;
+        videoReceiver.start(owner, capture, texture, routeEndpoint, pairing.token, pairing.pin, selection, width, height, new VideoReceiver.Listener() {
+            @Override public void ready(int frameWidth, int frameHeight) {
+                ui.post(() -> {
+                    synchronized (MainActivity.this) {
+                        if (!isCurrent(generation) || client != owner || !sessions.acceptsCapture(capture) || !wantsVideo()
+                                || !videoReceiver.matches(owner, capture, texture)) return;
+                        videoFailure = "";
+                        videoWidth = frameWidth; videoHeight = frameHeight; fitVideo();
+                        videoView.setAlpha(1); frameView.setVideoFrame(frameWidth, frameHeight, generation, capture);
+                        Log.i("BooxSidecar", "Hardware video output: " + selection.name + " " + frameWidth + "x" + frameHeight);
+                    }
+                });
+            }
+            @Override public void failed(String reason) {
+                ui.post(() -> {
+                    synchronized (MainActivity.this) {
+                        if (!isCurrent(generation) || client != owner || !sessions.acceptsCapture(capture)) return;
+                        if ("auto".equals(videoPreference)) failedVideoCodecs.add(selection.codec);
+                        else failedVideoCapture = capture;
+                        videoFailure = reason == null ? "video unavailable" : reason;
+                        videoReceiver.stop(); lastFrameID = -1; nextStatusAt = 0;
+                        ensureVideo();
+                        status.setText(wantsVideo() ? "Trying another hardware codec…" : "JPEG fallback: " + videoFailure);
+                    }
+                });
+            }
+        });
+    }
+
+    private void fitVideo() {
+        if (videoWidth < 1 || videoHeight < 1 || videoView.getWidth() < 1 || videoView.getHeight() < 1) return;
+        float scale = Math.min((float) videoView.getWidth() / videoWidth, (float) videoView.getHeight() / videoHeight);
+        Matrix transform = new Matrix();
+        transform.setScale(videoWidth * scale / videoView.getWidth(), videoHeight * scale / videoView.getHeight(),
+                videoView.getWidth() / 2f, videoView.getHeight() / 2f);
+        videoView.setTransform(transform);
+    }
+
     private void applyProfile(int width, boolean useColor, double quality) {
         maxWidth = width;
         color = useColor;
@@ -301,10 +421,12 @@ public final class MainActivity extends Activity {
 
     private void startSession() {
         stopSession();
+        failedVideoCapture = ""; videoFailure = ""; failedVideoCodecs.clear(); selectedVideoCapture = ""; videoSurfaceWaitAt = 0;
         if (!resumed) return;
         lastConnectRequest = SystemClock.elapsedRealtime();
         frameView.clearFrame();
         final int session = sessions.begin();
+        currentSession = session;
         try {
             SessionRouter.Pairing pairing = new SessionRouter.Pairing(PairingStore.load(preferences));
             status.setText("Connecting to your saved Mac…");
@@ -323,7 +445,9 @@ public final class MainActivity extends Activity {
 
     private synchronized void activateRoute(int session, SessionRouter.Pairing pairing, SessionRouter.Route route) {
         if (!isCurrent(session) || !sessions.activate(session, route.client)) { route.client.cancel(); return; }
+        videoReceiver.stop();
         PinnedClient old = client;
+        failedVideoCapture = ""; videoFailure = ""; failedVideoCodecs.clear(); selectedVideoCapture = ""; videoSurfaceWaitAt = 0;
         client = route.client;
         routeEndpoint = route.endpoint;
         routePairing = pairing;
@@ -331,7 +455,7 @@ public final class MainActivity extends Activity {
         lastFrameID = -1;
         nextStatusAt = 0;
         measurementStart = SystemClock.elapsedRealtime();
-        receivedFrames = 0;
+        receivedFrames = 0; lastVideoMeasurement = 0;
         router.activated(session);
         stopInput();
         PendingFrame discard = pendingFrame.getAndSet(null);
@@ -361,6 +485,8 @@ public final class MainActivity extends Activity {
 
     private synchronized void stopSession() {
         sessions.stop();
+        videoReceiver.stop();
+        if (videoView != null) videoView.setAlpha(0);
         updateScreenLock();
         router.stop();
         if (frameView != null) {
@@ -416,19 +542,19 @@ public final class MainActivity extends Activity {
                             : !result.optBoolean("capturing") ? "Start capture on your Mac."
                             : result.optBoolean("demo") ? "Demo frames" : "Connected";
                     nextStatusAt = started + (sessions.hostAsleep() ? 5000 : 2000);
-                    double measured = receivedFrames * 1000.0 / Math.max(1, started - measurementStart);
-                    postStatus(session, connection, (pairing.usb.equals(endpoint) ? "USB" : "Wi-Fi") + " · " + hostStatus + " · " + fps + " FPS requested · "
-                            + String.format(java.util.Locale.ROOT, "%.1f", measured) + " FPS received · "
+                    double measured = (wantsVideo() ? Math.max(0, videoReceiver.frames() - lastVideoMeasurement) : receivedFrames) * 1000.0 / Math.max(1, started - measurementStart);
+                    postStatus(session, connection, (pairing.usb.equals(endpoint) ? "USB" : "Wi-Fi") + " · " + hostStatus + " · " + (wantsVideo() ? 60 : fps) + " FPS requested · "
+                            + String.format(java.util.Locale.ROOT, "%.1f", measured) + " FPS received · " + (wantsVideo() ? "hardware video" : videoFailure.isEmpty() ? "JPEG" : "JPEG fallback: " + videoFailure) + " · "
                             + (color ? "color" : "grayscale") + " · " + maxWidth + " px", !sessions.captureReady());
                     if (started - measurementStart >= 5000) {
                         Log.i("BooxSidecar", "Stream stats: " + String.format(java.util.Locale.ROOT, "%.1f", measured)
                                 + " FPS received, " + fps + " requested, session=" + session);
                         measurementStart = started;
-                        receivedFrames = 0;
+                        receivedFrames = 0; lastVideoMeasurement = videoReceiver.frames();
                     }
                 }
             }
-            PinnedClient.Response response = sessions.captureReady() ? connection.frame(lastFrameID)
+            PinnedClient.Response response = sessions.captureReady() && !wantsVideo() ? connection.frame(lastFrameID)
                     : new PinnedClient.Response(new byte[0], -1);
             if (response.bytes.length != 0 && isCurrent(session)) {
                 if (!sessions.acceptsCapture(response.captureSession)) {
@@ -462,7 +588,7 @@ public final class MainActivity extends Activity {
                     }
                 }
             }
-            delay = sessions.captureReady() ? Math.max(1, 1000 / fps - (SystemClock.elapsedRealtime() - started)) : (sessions.hostAsleep() ? 3000 : 500);
+            delay = wantsVideo() ? 500 : sessions.captureReady() ? Math.max(1, 1000 / fps - (SystemClock.elapsedRealtime() - started)) : (sessions.hostAsleep() ? 3000 : 500);
         } catch (Exception exception) {
             connectionFailed(session, connection, exception);
             return;
@@ -497,8 +623,8 @@ public final class MainActivity extends Activity {
         framePosted = false;
         PendingFrame frame = pendingFrame.getAndSet(null);
         if (frame == null) return;
-        if (!isCurrent(frame.session) || !sessions.captureReady() || frame.owner != client || !sessions.acceptsCapture(frame.captureSession)) frame.bitmap.recycle();
-        else frameView.setFrame(frame.bitmap, frame.session, frame.captureSession);
+        if (!isCurrent(frame.session) || !sessions.captureReady() || frame.owner != client || !sessions.acceptsCapture(frame.captureSession) || wantsVideo()) frame.bitmap.recycle();
+        else { videoView.setAlpha(0); frameView.setFrame(frame.bitmap, frame.session, frame.captureSession); }
     }
 
     private synchronized void setCaptureState(int session, PinnedClient owner, boolean ready, String reportedSession, boolean asleep, boolean inputEnabled) {
@@ -507,6 +633,7 @@ public final class MainActivity extends Activity {
         sessions.updateInputPermission(session, owner, inputEnabled);
         if (!sessions.inputAllowed()) stopInput();
         if (!sessions.captureReady() || changed) {
+            videoReceiver.stop();
             lastFrameID = -1;
             stopInput();
             PendingFrame discarded = pendingFrame.getAndSet(null);
@@ -517,7 +644,8 @@ public final class MainActivity extends Activity {
             synchronized (MainActivity.this) {
                 if (!isCurrent(session) || !sessions.owns(session, owner)
                         || !sessions.captureSession().equals(expectedCapture) || sessions.hostAsleep() != asleep) return;
-                if ((changed || !sessions.captureReady()) && !asleep) frameView.clearFrame();
+                if ((changed || !sessions.captureReady()) && !asleep) { frameView.clearFrame(); videoView.setAlpha(0); }
+                ensureVideo();
                 updateFrameInput();
                 updateScreenLock();
             }
@@ -626,9 +754,10 @@ public final class MainActivity extends Activity {
     }
 
     private synchronized void adoptHostSettings(int session, PinnedClient owner, JSONObject result) {
+        if (isCurrent(session) && sessions.owns(session, owner)) videoStatus = result;
         if (!isCurrent(session) || !sessions.owns(session, owner) || pendingSettings.get() != null) return;
         fps = Math.max(1, Math.min(60, result.optInt("fps", fps)));
-        maxWidth = Math.max(600, Math.min(2480, result.optInt("maxWidth", maxWidth)));
+        maxWidth = Math.max(600, Math.min(3200, result.optInt("maxWidth", maxWidth)));
         color = !result.optBoolean("grayscale", !color);
         double reportedQuality = result.optDouble("jpegQuality", jpegQuality);
         if (Double.isFinite(reportedQuality)) jpegQuality = Math.max(0.4, Math.min(0.95, reportedQuality));
@@ -716,7 +845,6 @@ public final class MainActivity extends Activity {
         resumed = true;
         startNetworkMonitoring();
         acquireWakeLocks();
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         startSession();
     }
 
@@ -735,21 +863,25 @@ public final class MainActivity extends Activity {
     // a Mac wake is still detected; the screen lock is dropped while the Mac
     // display sleeps so the tablet can idle down, and ACQUIRE_CAUSES_WAKEUP
     // brings it back on wake.
-    @SuppressWarnings("deprecation")
-    private void acquireWakeLocks() {
-        if (powerManager == null) return;
-        if (cpuLock == null) {
-            cpuLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "boox:stream");
-            cpuLock.setReferenceCounted(false);
-            cpuLock.acquire();
-        }
-        updateScreenLock();
-    }
+    private void acquireWakeLocks() { updateScreenLock(); }
 
     @SuppressWarnings("deprecation")
     private void updateScreenLock() {
         if (powerManager == null) return;
-        if (resumed && !sessions.hostAsleep()) {
+        boolean connected = resumed && client != null && (sessions.captureReady() || sessions.hostAsleep());
+        if (connected) {
+            if (cpuLock == null) {
+                cpuLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "boox:stream");
+                cpuLock.setReferenceCounted(false);
+            }
+            if (!cpuLock.isHeld()) cpuLock.acquire();
+        } else if (cpuLock != null) {
+            if (cpuLock.isHeld()) cpuLock.release();
+            cpuLock = null;
+        }
+        boolean keepScreen = connected && sessions.captureReady() && !sessions.hostAsleep();
+        if (keepScreen) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             if (screenLock == null || !screenLock.isHeld()) {
                 releaseScreenLock();
                 screenLock = powerManager.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK
@@ -758,6 +890,7 @@ public final class MainActivity extends Activity {
                 screenLock.acquire();
             }
         } else {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             releaseScreenLock();
         }
     }
@@ -789,6 +922,7 @@ public final class MainActivity extends Activity {
         releaseWakeLocks();
         worker.shutdownNow();
         inputWorker.shutdownNow();
+        videoReceiver.close();
         router.close();
         discovery.stop();
         frameView.clearFrame();

@@ -18,6 +18,8 @@ struct DisplayInfo: Identifiable {
     @Published var grayscale = false
     @Published var jpegQuality = 0.70
     @Published var maxWidth = 1240
+    @Published var deviceProfile = DeviceProfile.noteAir4C
+    @Published var videoBitrate = 20
     @Published var capturing = false
     @Published var starting = false
     @Published var permission = CGPreflightScreenCaptureAccess()
@@ -71,6 +73,8 @@ struct DisplayInfo: Identifiable {
     private let wirelessServer = HTTPServer()
     private var capture: ScreenCapture?
     private var captureDisplayID: CGDirectDisplayID?
+    private var captureWidth = 0
+    private var captureGrayscale = false
     private var generation = 0
     private let sharingAuthority = SharingAuthority()
     private var captureSession = ""
@@ -129,7 +133,9 @@ struct DisplayInfo: Identifiable {
             let prefs = UserDefaults.standard
             virtualPlacement = VirtualDisplayPlacement(data: prefs.data(forKey: "virtualDisplay.placement"))
             if let value = prefs.object(forKey: "capture.fps") as? Int, (1...60).contains(value) { fps = value }
-            if let value = prefs.object(forKey: "capture.width") as? Int, (600...2480).contains(value) { maxWidth = value }
+            if let value = prefs.object(forKey: "capture.width") as? Int, (600...3200).contains(value) { maxWidth = value }
+            if let value = prefs.string(forKey: "display.device"), let profile = DeviceProfile(rawValue: value) { deviceProfile = profile }
+            if let value = prefs.object(forKey: "capture.videoBitrate") as? Int, (4...80).contains(value) { videoBitrate = value }
             if prefs.object(forKey: "capture.grayscale") != nil { grayscale = prefs.bool(forKey: "capture.grayscale") }
             if let value = prefs.object(forKey: "capture.jpegQuality") as? Double, (0.4...0.95).contains(value) { jpegQuality = value }
             if let value = prefs.string(forKey: "display.position"), ["left", "right"].contains(value) { displayPosition = value }
@@ -284,7 +290,8 @@ struct DisplayInfo: Identifiable {
                 stopCapture(); releaseVirtualDisplay(); refreshDisplays()
             }
         }
-        let id = virtualDisplay.createExtendedDisplay(orientation: displayOrientation == "portrait" ? .portrait : .landscape)
+        let geometry = deviceProfile.geometry(portrait: displayOrientation == "portrait")
+        let id = virtualDisplay.createExtendedDisplay(width: UInt32(geometry.width), height: UInt32(geometry.height), physicalSize: geometry.physicalSize)
         guard id != 0 else { message = virtualDisplay.lastError ?? "Virtual display creation failed."; return }
         virtualDisplayID = id
         // WindowServer and ScreenCaptureKit discover new displays asynchronously.
@@ -658,12 +665,29 @@ struct DisplayInfo: Identifiable {
 
     func applyProfile(_ name: String) {
         fps = 60
+        let nativeWidth = deviceProfile.geometry(portrait: displayOrientation == "portrait").pixelWidth
         switch name {
-        case "Speed": maxWidth = 1240; grayscale = false; jpegQuality = 0.60
-        case "Sharp text": maxWidth = 2480; grayscale = true; jpegQuality = 0.88
-        default: maxWidth = 1240; grayscale = false; jpegQuality = 0.78
+        case "Speed": maxWidth = max(600, nativeWidth / 2); grayscale = deviceProfile == .noteMax; jpegQuality = deviceProfile == .noteMax ? 0.80 : 0.60
+        case "Sharp text": maxWidth = nativeWidth; grayscale = true; jpegQuality = deviceProfile == .noteMax ? 0.95 : 0.88
+        default: maxWidth = deviceProfile == .noteMax ? nativeWidth : max(600, nativeWidth / 2); grayscale = deviceProfile == .noteMax; jpegQuality = deviceProfile == .noteMax ? 0.90 : 0.78
         }
         applySettings()
+    }
+
+    func setDeviceProfile(_ profile: DeviceProfile) {
+        guard profile != deviceProfile, !creatingExtendedDisplay else { return }
+        deviceProfile = profile
+        maxWidth = profile.geometry(portrait: displayOrientation == "portrait").pixelWidth
+        grayscale = profile == .noteMax
+        if profile == .noteMax { jpegQuality = 0.90 }
+        if !browserEnabled { UserDefaults.standard.set(profile.rawValue, forKey: "display.device") }
+        let recreate = virtualDisplayID != 0 && displayID == virtualDisplayID && !displayAsleep
+        if virtualDisplayID != 0 {
+            if recreate { stopCapture() }
+            releaseVirtualDisplay(); refreshDisplays()
+        }
+        applySettings()
+        if recreate { Task { await prepareExtendedDisplay(requestPermission: permission) } }
     }
 
     var wirelessAddresses: [String] { DevicePairing.addresses }
@@ -691,6 +715,10 @@ struct DisplayInfo: Identifiable {
     func setOrientation(_ orientation: String) {
         guard (orientation == "landscape" || orientation == "portrait"), orientation != displayOrientation, !creatingExtendedDisplay else { return }
         displayOrientation = orientation
+        if deviceProfile == .noteMax {
+            maxWidth = deviceProfile.geometry(portrait: orientation == "portrait").pixelWidth
+            if !browserEnabled { UserDefaults.standard.set(maxWidth, forKey: "capture.width") }
+        }
         if !browserEnabled { UserDefaults.standard.set(orientation, forKey: "display.orientation") }
         // Orientation changes the display mode, so the virtual display must be
         // recreated. If it does not exist (or the display is asleep), the saved
@@ -762,14 +790,22 @@ struct DisplayInfo: Identifiable {
         captureSession = UUID().uuidString
         let currentGeneration = generation
         let session = ScreenCapture()
+        let handoff = CapturedFrameHandoff()
         capture = session
         starting = true
         message = "Starting capture…"
         session.onFrame = { [weak self] frame in
+            guard handoff.offer(frame) else { return }
             Task { @MainActor in
-                guard let self, self.generation == currentGeneration else { return }
+                guard let frame = handoff.take(), let self, self.generation == currentGeneration else { return }
                 self.frame = frame
                 self.frameID += 1
+            }
+        }
+        session.onVideoError = { [weak self] text in
+            Task { @MainActor in
+                guard let self, self.generation == currentGeneration else { return }
+                self.message = "Video: \(text) JPEG remains available."
             }
         }
         session.onError = { [weak self] text in
@@ -782,6 +818,7 @@ struct DisplayInfo: Identifiable {
         }
         let id = displayID, rate = fps, width = maxWidth, gray = grayscale, quality = jpegQuality
         captureDisplayID = id
+        captureWidth = width; captureGrayscale = gray
         Task {
             do {
                 try await session.start(displayID: id, fps: rate, maxWidth: width, grayscale: gray, jpegQuality: quality)
@@ -843,8 +880,14 @@ struct DisplayInfo: Identifiable {
             prefs.set(maxWidth, forKey: "capture.width")
             prefs.set(grayscale, forKey: "capture.grayscale")
             prefs.set(jpegQuality, forKey: "capture.jpegQuality")
+            prefs.set(videoBitrate, forKey: "capture.videoBitrate")
         }
-        if capturing || starting { stopCapture(); startCapture() }
+        if capturing || starting {
+            if captureDisplayID == displayID && captureWidth == maxWidth && captureGrayscale == grayscale {
+                capture?.updateJPEG(fps: fps, quality: jpegQuality)
+                capture?.updateVideoBitrate(videoBitrate * 1_000_000)
+            } else { stopCapture(); startCapture() }
+        }
     }
 
     func enableInput(_ enabled: Bool) {
@@ -863,7 +906,17 @@ struct DisplayInfo: Identifiable {
     private func status() -> [String: Any] {
         let allowed = inputEnabled && AXIsProcessTrusted()
         if !allowed { releaseDrag() }
-        return ["protocol": 2, "capture_session": captureSession, "capturing": capturing, "permission": demo || permission, "demo": demo, "inputEnabled": allowed, "frameID": frameID, "width": frame?.width ?? 0, "height": frame?.height ?? 0, "fps": fps, "maxWidth": maxWidth, "jpegQuality": jpegQuality, "jpegBytes": frame?.jpeg.count ?? 0, "encodeMilliseconds": frame?.encodingMilliseconds ?? 0, "grayscale": grayscale, "displayID": displayID, "virtualDisplayID": virtualDisplayID, "extendedDesktop": displayID == virtualDisplayID && virtualDisplayID != 0, "wirelessEnabled": wirelessEnabled, "wirelessAddresses": wirelessAddresses, "spki_sha256": fingerprint, "host_id": hostID, "displayAsleep": displayAsleep, "position": displayPosition, "orientation": displayOrientation, "message": message]
+        var result: [String: Any] = ["protocol": 2, "capture_session": captureSession, "capturing": capturing, "permission": demo || permission, "demo": demo, "inputEnabled": allowed, "frameID": frameID, "width": frame?.width ?? 0, "height": frame?.height ?? 0, "fps": fps, "maxWidth": maxWidth, "jpegQuality": jpegQuality, "jpegBytes": frame?.jpeg.count ?? 0, "encodeMilliseconds": frame?.encodingMilliseconds ?? 0, "grayscale": grayscale, "displayID": displayID, "virtualDisplayID": virtualDisplayID, "extendedDesktop": displayID == virtualDisplayID && virtualDisplayID != 0, "wirelessEnabled": wirelessEnabled, "wirelessAddresses": wirelessAddresses, "spki_sha256": fingerprint, "host_id": hostID, "displayAsleep": displayAsleep, "position": displayPosition, "orientation": displayOrientation, "message": message]
+        let dimensions = capture?.dimensions ?? (width: 0, height: 0)
+        result["deviceProfile"] = deviceProfile.rawValue
+        result["captureFPS"] = demo ? fps : 60
+        result["videoProtocol"] = browserEnabled ? 0 : 1
+        result["videoCodecs"] = browserEnabled ? [] : ["h264", "hevc"]
+        result["videoWidth"] = dimensions.width
+        result["videoHeight"] = dimensions.height
+        result["videoFrames"] = capture?.videoFrames ?? 0
+        result["videoBitrate"] = videoBitrate
+        return result
     }
 
     private func handle(_ request: HTTPRequest) -> HTTPResponse {
@@ -895,14 +948,25 @@ struct DisplayInfo: Identifiable {
             }
             if let site = request.headers["sec-fetch-site"], site != "same-origin" && site != "none" { return .error("Cross-origin request rejected", status: 403) }
         }
-        let getPaths = ["/health", "/api/status", "/api/displays", "/api/frame", "/", "/index.html", "/app.js", "/style.css"]
+        let getPaths = ["/health", "/api/status", "/api/displays", "/api/frame", "/api/video", "/", "/index.html", "/app.js", "/style.css"]
         let postPaths = ["/api/settings", "/api/input"]
         if getPaths.contains(request.path) && request.method != "GET" || postPaths.contains(request.path) && request.method != "POST" { return .error("Method not allowed", status: 405) }
         switch request.path {
         case "/health": return .json(["ok": true, "protocol": 2])
         case "/api/status": return .json(status())
         case "/api/displays": return .json(["displays": displays.map(\.json)])
+        case "/api/video":
+            guard !browserEnabled, request.secure else { return .error("Video requires native pinned TLS", status: 403) }
+            guard capturing, !captureSession.isEmpty, let capture,
+                  let captureDisplayID, CGDisplayIsActive(captureDisplayID) != 0 else { return .error("Capture is inactive", status: 503) }
+            guard Set(request.query.keys).isSubset(of: ["codec"]),
+                  let codec = request.query["codec"], ["h264", "hevc"].contains(codec) else { return .error("Unsupported video codec", status: 400) }
+            do {
+                let stream = try capture.video(codec: codec, bitrate: videoBitrate * 1_000_000, captureSession: captureSession)
+                return HTTPResponse(headers: ["X-Capture-Session": captureSession, "X-Video-Protocol": "1"], stream: stream)
+            } catch { return .error(error.localizedDescription, status: 503) }
         case "/api/frame":
+            capture?.requestJPEG()
             if capturing && !demo && captureDisplayID.map({ CGDisplayIsActive($0) != 0 }) != true {
                 stop()
                 return HTTPResponse(status: 204)
@@ -934,9 +998,14 @@ struct DisplayInfo: Identifiable {
 
     private func settings(_ object: [String: Any]) -> HTTPResponse {
         guard object["displayID"] == nil else { return .error("Select the shared display locally on the Mac", status: 403) }
-        guard Set(object.keys).isSubset(of: ["fps", "grayscale", "maxWidth", "jpegQuality"]) else { return .error("Unknown setting", status: 400) }
+        guard Set(object.keys).isSubset(of: ["fps", "grayscale", "maxWidth", "jpegQuality", "videoBitrate"]) else { return .error("Unknown setting", status: 400) }
         var newFPS = fps, newWidth = maxWidth, newGray = grayscale
         var newQuality = jpegQuality
+        var newBitrate = videoBitrate
+        if let raw = object["videoBitrate"] {
+            guard let value = number(raw), (4...80).contains(value), value.rounded() == value else { return .error("videoBitrate must be integer Mbps from 4 to 80", status: 400) }
+            newBitrate = Int(value)
+        }
         if let raw = object["fps"] {
             guard let value = number(raw), (1...60).contains(value), value.rounded() == value else { return .error("fps must be an integer from 1 to 60", status: 400) }
             newFPS = Int(value)
@@ -946,15 +1015,15 @@ struct DisplayInfo: Identifiable {
             newQuality = value
         }
         if let raw = object["maxWidth"] {
-            guard let value = number(raw), (600...2480).contains(value), value.rounded() == value else { return .error("maxWidth must be an integer from 600 to 2480", status: 400) }
+            guard let value = number(raw), (600...3200).contains(value), value.rounded() == value else { return .error("maxWidth must be an integer from 600 to 3200", status: 400) }
             newWidth = Int(value)
         }
         if let raw = object["grayscale"] {
             guard let value = raw as? NSNumber, CFGetTypeID(value) == CFBooleanGetTypeID() else { return .error("grayscale must be boolean", status: 400) }
             newGray = value.boolValue
         }
-        let changed = jpegQuality != newQuality || fps != newFPS || maxWidth != newWidth || grayscale != newGray
-        jpegQuality = newQuality; fps = newFPS; maxWidth = newWidth; grayscale = newGray
+        let changed = videoBitrate != newBitrate || jpegQuality != newQuality || fps != newFPS || maxWidth != newWidth || grayscale != newGray
+        videoBitrate = newBitrate; jpegQuality = newQuality; fps = newFPS; maxWidth = newWidth; grayscale = newGray
         if changed { applySettings() }
         return .json(status())
     }
@@ -1056,7 +1125,7 @@ struct DisplayInfo: Identifiable {
     }
 
     private func makeDemoFrame() {
-        let width = min(maxWidth, 2480), height = min(maxWidth, 2480) * 3 / 4
+        let width = min(maxWidth, 3200), height = min(maxWidth, 3200) * 3 / 4
         guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0), let context = NSGraphicsContext(bitmapImageRep: bitmap) else { return }
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = context

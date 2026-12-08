@@ -1,5 +1,24 @@
 # BOOX Sidecar hardware acceptance
 
+## Note Max / source v0.5.0 acceptance (2026-12-08)
+
+Software builds and native Mac encoder checks pass. No Note Max is currently
+attached; the following physical checks remain open. Record commit, APK build,
+Mac/BOOX firmware, codec, orientation and transport with every result.
+
+- [ ] Read actual SoC/firmware and MediaCodec capability data; identify hardware H.264/HEVC profiles, native size/rate and bitrate limits.
+- [ ] Select Note Max on the Mac; create 1600 × 1200 logical / 3200 × 2400 native landscape and 1200 × 1600 logical / 2400 × 3200 native portrait.
+- [ ] Verify independent desktop, placement, native text and no unintended resize/crop in both orientations.
+- [ ] Receive real video over pinned USB TLS and pinned Wi-Fi; record the actual decoder name and output crop.
+- [ ] Compare automatic H.264/HEVC and JPEG compatibility; unsupported codecs and delivery faults recover without a broken reference chain.
+- [ ] Validate tap/drag/scroll coordinates, letterboxes and local input revocation with video output.
+- [ ] Rotate, background/resume, unplug/replug USB and interrupt Wi-Fi; obsolete output/input must not reappear.
+- [ ] Mac sleep preserves the last image, drops screen-on enforcement and resumes correctly; disconnection/background releases wake locks.
+- [ ] Confirm BOOX refresh mode stays unchanged until explicitly selected; test supported/manual full refresh and observe ghosting.
+- [ ] Measure camera-based typing/scrolling median/p95 latency and sustained decoder/stream performance.
+- [ ] Run a 30–60 minute mixed editor/document session; record fine text, ghosting, tablet CPU/memory/GC, traffic and energy with USB charging accounted for.
+
+
 Updated 2026-10-28. Record Mac version, BOOX firmware, app build, connection type/network and test date with each result. Compilation, a created virtual display and synthetic frames do not establish native end-to-end streaming or physical panel performance.
 
 Historical device record: NoteAir4C, Android 13; installed native app **v0.3 / version code 3** on 2026-10-28. The sections below marked v0.2 are the earlier verified baseline; the v0.3 checklist tracks that release's one-Connect, remembered-pairing and auto-route flow. These checkmarks do not establish current protocol-2 acceptance. Identify the connected model, firmware, commit, and protocol for each new run; version code 3 alone does not distinguish current source from the historical release.

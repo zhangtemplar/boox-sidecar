@@ -18,6 +18,7 @@ struct HTTPResponse {
     var headers: [String: String] = [:]
     var body: Data = Data()
     var authority: SharingAuthority.Ticket?
+    var stream: VideoBroadcast?
 
     static func json(_ object: [String: Any], status: Int = 200) -> HTTPResponse {
         HTTPResponse(status: status, body: (try? JSONSerialization.data(withJSONObject: object)) ?? Data())
@@ -33,6 +34,7 @@ final class HTTPServer {
     private let queue = DispatchQueue(label: "boox.http")
     private var connections: [UUID: NWConnection] = [:]
     private var sensitiveConnections = Set<ObjectIdentifier>()
+    private var subscriptions: [ObjectIdentifier: (VideoBroadcast, UUID)] = [:]
     var handler: ((HTTPRequest, @escaping (HTTPResponse) -> Void) -> Void)?
     var onError: ((String) -> Void)?
     var onReady: (() -> Void)?
@@ -75,6 +77,9 @@ final class HTTPServer {
                     self?.connections.removeValue(forKey: id)
                     self?.sensitiveConnections.remove(connectionID)
                     self?.timeouts.removeValue(forKey: connectionID)?.cancel()
+                    if let subscription = self?.subscriptions.removeValue(forKey: connectionID) {
+                        subscription.0.unsubscribe(subscription.1)
+                    }
                 default: break
                 }
             }
@@ -97,6 +102,9 @@ final class HTTPServer {
         listener = nil
         for connection in connections.values { connection.cancel() }
         connections.removeAll()
+        let oldSubscriptions = Array(subscriptions.values)
+        subscriptions.removeAll()
+        oldSubscriptions.forEach { $0.0.unsubscribe($0.1) }
         sensitiveConnections.removeAll()
         for timeout in timeouts.values { timeout.cancel() }
         timeouts.removeAll()
@@ -170,6 +178,7 @@ final class HTTPServer {
 
     private func send(_ response: HTTPResponse, on connection: NWConnection, keepAlive: Bool = false, secure: Bool = false, loopback: Bool = true) {
         guard connections.values.contains(where: { $0 === connection }) else { connection.cancel(); return }
+        if let stream = response.stream { sendStream(response, stream: stream, on: connection); return }
         let reasons = [200: "OK", 204: "No Content", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 413: "Payload Too Large", 500: "Internal Server Error", 503: "Service Unavailable"]
         var header = "HTTP/1.1 \(response.status) \(reasons[response.status] ?? "Error")\r\nContent-Type: \(response.type)\r\nContent-Length: \(response.body.count)\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: \(keepAlive ? "keep-alive" : "close")\r\n"
         for (key, value) in response.headers { header += "\(key): \(value)\r\n" }
@@ -183,5 +192,39 @@ final class HTTPServer {
         if let authority = response.authority {
             if !authority.perform(transmit) { connection.cancel() }
         } else { transmit() }
+    }
+
+    private func sendStream(_ response: HTTPResponse, stream: VideoBroadcast, on connection: NWConnection) {
+        let key = ObjectIdentifier(connection)
+        timeouts.removeValue(forKey: key)?.cancel()
+        var header = "HTTP/1.1 200 OK\r\nContent-Type: application/x-boox-video\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+        for (name, value) in response.headers { header += "\(name): \(value)\r\n" }
+        header += "\r\n"
+        let begin = { [weak self, weak connection] in
+            guard let connection else { return }
+            connection.send(content: Data(header.utf8), completion: .contentProcessed { [weak self, weak connection] error in
+                guard let self, let connection, error == nil,
+                      self.connections.values.contains(where: { $0 === connection }) else { connection?.cancel(); return }
+                let id = stream.subscribe(send: { [weak self, weak connection] packet, finished in
+                    guard let self, let connection else { finished(false); return }
+                    self.queue.async {
+                        guard self.connections.values.contains(where: { $0 === connection }) else { finished(false); return }
+                        var chunk = Data("\(String(packet.count, radix: 16))\r\n".utf8)
+                        chunk.append(packet); chunk.append(contentsOf: [13, 10])
+                        let transmit = {
+                            connection.send(content: chunk, completion: .contentProcessed { error in finished(error == nil) })
+                        }
+                        if let authority = response.authority {
+                            if !authority.perform(transmit) { connection.cancel(); finished(false) }
+                        } else { transmit() }
+                    }
+                }, close: { [weak connection] in connection?.cancel() })
+                if let id { self.subscriptions[key] = (stream, id) }
+                else { connection.cancel() }
+            })
+        }
+        if let authority = response.authority {
+            if !authority.perform(begin) { connection.cancel() }
+        } else { begin() }
     }
 }

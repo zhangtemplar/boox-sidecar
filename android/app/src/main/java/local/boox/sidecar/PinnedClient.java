@@ -105,6 +105,47 @@ final class PinnedClient {
         return request("/api/frame?after=" + after, null, MAX_FRAME_BYTES);
     }
 
+    VideoBody video(String codec, String captureSession) throws Exception {
+        if (!"h264".equals(codec) && !"hevc".equals(codec) || !CaptureSessionState.valid(captureSession))
+            throw new IOException("Invalid video request.");
+        if (cancelled) throw new IOException("Session stopped.");
+        HttpsURLConnection connection = (HttpsURLConnection) new URL(endpoint + "/api/video?codec=" + codec).openConnection();
+        active = connection;
+        boolean opened = false;
+        try {
+            if (cancelled) throw new IOException("Session stopped.");
+            connection.setSSLSocketFactory(sockets);
+            connection.setHostnameVerifier(hostnameVerifier);
+            connection.setConnectTimeout(connectTimeout);
+            connection.setReadTimeout(readTimeout);
+            connection.setInstanceFollowRedirects(false);
+            connection.setUseCaches(false);
+            connection.setRequestProperty("Authorization", "Bearer " + token);
+            connection.setRequestProperty("Accept", "application/x-boox-video");
+            int status = connection.getResponseCode();
+            if (status != 200 || !"application/x-boox-video".equalsIgnoreCase(connection.getContentType())
+                    || !"1".equals(connection.getHeaderField("X-Video-Protocol"))
+                    || !captureSession.equals(connection.getHeaderField("X-Capture-Session")))
+                throw new IOException("Video unavailable or capture session changed (HTTP " + status + ").");
+            InputStream input = connection.getInputStream();
+            if (cancelled) { input.close(); throw new IOException("Session stopped."); }
+            opened = true;
+            return new VideoBody(connection, input);
+        } finally {
+            if (!opened) { connection.disconnect(); active = null; }
+        }
+    }
+
+    final class VideoBody implements AutoCloseable {
+        final InputStream input;
+        private final HttpURLConnection connection;
+        VideoBody(HttpURLConnection connection, InputStream input) { this.connection = connection; this.input = input; }
+        @Override public void close() throws IOException {
+            try { input.close(); }
+            finally { connection.disconnect(); if (active == connection) active = null; }
+        }
+    }
+
     private Response request(String path, JSONObject body, int limit) throws Exception {
         if (cancelled) throw new IOException("Session stopped.");
         HttpURLConnection connection = (HttpURLConnection) new URL(endpoint + path).openConnection();

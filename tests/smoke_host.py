@@ -95,7 +95,7 @@ class HostSmoke(unittest.TestCase):
             self.assertNotIn('Access-Control-Allow-Origin', headers)
 
     def test_authentication(self):
-        for path in ('/api/status', '/api/displays', '/api/frame'):
+        for path in ('/api/status', '/api/displays', '/api/frame', '/api/video?codec=h264'):
             self.assertEqual(self.request(path, auth=False)[0], 401)
             self.assertEqual(self.request(path, headers={'Authorization': 'Bearer wrong'})[0], 401)
         code, _, body = self.request('/api/status')
@@ -134,7 +134,8 @@ class HostSmoke(unittest.TestCase):
 
     def test_settings_validation_and_update(self):
         for body in ({'fps': 0}, {'fps': 61}, {'fps': True}, {'fps': 1.5},
-                     {'maxWidth': 3000}, {'grayscale': 1}, {'unknown': 1},
+                     {'maxWidth': 3201}, {'videoBitrate': 3}, {'videoBitrate': 81}, {'videoBitrate': True}, {'videoBitrate': 4.5},
+                     {'grayscale': 1}, {'unknown': 1},
                      {'jpegQuality': 0.39}, {'jpegQuality': 0.96}, {'jpegQuality': True}):
             self.assertEqual(self.request('/api/settings', 'POST', body)[0], 400, body)
         code, _, body = self.request('/api/settings', 'POST', {'fps': 3, 'maxWidth': 930, 'grayscale': False, 'jpegQuality': 0.6})
@@ -143,6 +144,15 @@ class HostSmoke(unittest.TestCase):
         self.assertFalse(json.loads(body)['grayscale'])
         self.assertEqual(json.loads(body)['jpegQuality'], 0.6)
         self.assertEqual(self.request('/api/settings', 'POST', {'fps': 60, 'maxWidth': 1240, 'grayscale': False})[0], 200)
+
+    def test_note_max_settings_and_native_video_gate(self):
+        code, _, body = self.request('/api/settings', 'POST', {'maxWidth': 3200, 'grayscale': True, 'videoBitrate': 28})
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)['maxWidth'], 3200)
+        self.assertEqual(json.loads(body)['videoBitrate'], 28)
+        self.assertEqual(json.loads(body)['videoProtocol'], 0)
+        self.assertEqual(self.request('/api/video?codec=h264')[0], 403)
+        self.assertEqual(self.request('/api/settings', 'POST', {'maxWidth': 1240, 'grayscale': False})[0], 200)
 
     def test_remote_display_selection_is_rejected_atomically(self):
         code, _, body = self.request('/api/status')

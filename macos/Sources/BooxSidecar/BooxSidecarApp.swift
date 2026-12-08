@@ -22,7 +22,7 @@ struct HostView: View {
     @State private var advanced = false
     @State private var confirmForget = false
     private var fpsChoices: [Int] { Array(Set([5, 15, 30, 60, host.fps])).sorted() }
-    private var widthChoices: [Int] { Array(Set([930, 1240, 1860, 2480, host.maxWidth])).sorted() }
+    private var widthChoices: [Int] { Array(Set([930, 1240, 1600, 1860, 2400, 2480, 3200, host.maxWidth])).sorted() }
 
     var body: some View {
         ScrollView {
@@ -54,6 +54,9 @@ struct HostView: View {
                 }
                 GroupBox("Picture quality") {
                     VStack(alignment: .leading, spacing: 10) {
+                        Picker("Device", selection: Binding(get: { host.deviceProfile }, set: { host.setDeviceProfile($0) })) {
+                            ForEach(DeviceProfile.allCases, id: \.self) { profile in Text(profile.name).tag(profile) }
+                        }.disabled(host.creatingExtendedDisplay || host.demo)
                         HStack {
                             ForEach(["Speed", "Balanced", "Sharp text"], id: \.self) { profile in Button(profile) { host.applyProfile(profile) } }
                             Spacer()
@@ -76,9 +79,16 @@ struct HostView: View {
                             Text("recreates the BOOX desktop").font(.caption).foregroundStyle(.secondary)
                             Spacer()
                         }
-                        Text("\(host.maxWidth) px · \(host.fps) capture FPS · \(host.grayscale ? "Grayscale" : "Color") · JPEG \(Int(host.jpegQuality * 100))%")
+                        Text("\(host.maxWidth) px · 60 capture FPS · \(host.grayscale ? "Grayscale" : "Color") · video \(host.videoBitrate) Mb/s")
                             .font(.callout).foregroundStyle(.secondary)
-                        Text("1240 px matches the panel's color resolution. Sharp text uses the full 2480 px black-and-white resolution. E-ink refresh speed depends on the BOOX refresh mode; capture FPS is not panel FPS.").font(.caption).foregroundStyle(.secondary)
+                        Text(host.deviceProfile == .noteMax ? "Note Max uses a native 3200 × 2400 grayscale desktop (2400 × 3200 in portrait). The receiver selects a supported hardware video decoder, with JPEG fallback." : "1240 px matches the Air4 C's color resolution. Sharp text uses its monochrome resolution. Hardware video is available on supported firmware.").font(.caption).foregroundStyle(.secondary)
+                        Text("Capture stays at 60 FPS. Delivered frames depend on content and codec capacity; BOOX controls physical panel refresh.").font(.caption).foregroundStyle(.secondary)
+                        HStack {
+                            Text("Video bitrate")
+                            Slider(value: Binding(get: { Double(host.videoBitrate) }, set: { host.videoBitrate = Int($0) }), in: 4...80, step: 1,
+                                   onEditingChanged: { editing in if !editing { host.applySettings() } })
+                            Text("\(host.videoBitrate) Mb/s").monospacedDigit().frame(width: 75)
+                        }
                     }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 Toggle("Allow BOOX to control this Mac", isOn: Binding(get: { host.inputEnabled }, set: { host.enableInput($0) }))
@@ -92,7 +102,7 @@ struct HostView: View {
                             Button { host.refreshDisplays() } label: { Image(systemName: "arrow.clockwise") }
                         }
                         HStack {
-                            Picker("FPS", selection: Binding(get: { host.fps }, set: { host.fps = $0; host.applySettings() })) { ForEach(fpsChoices, id: \.self) { Text("\($0)").tag($0) } }.frame(width: 150)
+                            Picker("JPEG FPS", selection: Binding(get: { host.fps }, set: { host.fps = $0; host.applySettings() })) { ForEach(fpsChoices, id: \.self) { Text("\($0)").tag($0) } }.frame(width: 150)
                             Picker("Width", selection: Binding(get: { host.maxWidth }, set: { host.maxWidth = $0; host.applySettings() })) { ForEach(widthChoices, id: \.self) { Text("\($0) px").tag($0) } }.frame(width: 180)
                             Toggle("Grayscale", isOn: Binding(get: { host.grayscale }, set: { host.grayscale = $0; host.applySettings() }))
                         }

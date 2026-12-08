@@ -163,6 +163,8 @@ import CryptoKit
 
     static func checkSockets(_ root: URL, hostID: String, identity: TLSIdentity) throws {
         let server = HTTPServer(), authority = SharingAuthority(), state = RequestState()
+        let video = VideoBroadcast()
+        defer { video.close() }
         let token = String(repeating: "a", count: 64), held = DispatchSemaphore(value: 0)
         server.handler = { request, reply in
             state.received()
@@ -171,6 +173,10 @@ import CryptoKit
                 reply(.error("Pairing token required", status: 401)); return
             }
             if request.path == "/api/held" { state.hold(reply); held.signal(); return }
+            if request.path == "/api/video" {
+                reply(HTTPResponse(headers: ["X-Video-Protocol": "1"], authority: authority.ticket(), stream: video))
+                return
+            }
             if request.path == "/api/frame" {
                 let ticket = authority.ticket()
                 authority.invalidate()
@@ -211,6 +217,18 @@ import CryptoKit
         state.reply()
         expect(finished.wait(timeout: .now() + 5) == .success, "Cancelled request must complete")
         expect(state.completed?.exitCode != 0 && state.completed?.output.contains("obsolete-frame") == false, "Cancelled sensitive response must not be delivered")
+        video.requestSync = {
+            video.publish(EncodedVideoFrame(sequence: 1, timestamp: 1, sync: true,
+                configuration: Data("synthetic-video".utf8), nal: Data([0, 0, 0, 1, 0x65])))
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
+                authority.invalidate()
+                video.publish(EncodedVideoFrame(sequence: 2, timestamp: 2, sync: false,
+                    configuration: Data(), nal: Data("revoked-video".utf8)))
+            }
+        }
+        let streamed = try request(port: port, pin: identity.spkiPin, token: token, path: "/api/video")
+        expect(streamed.status == 200 && streamed.output.contains("synthetic-video"), "Pinned HTTP stream must deliver framed video")
+        expect(streamed.exitCode != 0 && !streamed.output.contains("revoked-video"), "Each stream send must honor authority revocation")
         server.stop()
         let reloaded = try TLSIdentity.load(directory: root.appendingPathComponent("TLS", isDirectory: true))
         try start(reloaded)
